@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""
+sarah_demo.py — AI Email/Message Assistant for Small Business
+Usage:
+    python sarah_demo.py --message "Your email or message text here"
+    python sarah_demo.py --message "..." --context "accounting firm"
+    python sarah_demo.py --score   # Run self-scoring test
+"""
+
+import argparse
+import json
+import sys
+import os
+import re
+import time
+
+try:
+    import requests
+except ImportError:
+    print("ERROR: requests package not installed. Run: pip install requests")
+    sys.exit(1)
+
+
+# ── Config ────────────────────────────────────────────────────────────────────
+
+DEFAULT_CONTEXT = "small accounting firm that handles bookkeeping, tax preparation, and financial advice for small businesses"
+
+SYSTEM_PROMPT = """You are a professional assistant for a {context}.
+
+Your job is to:
+1. Read incoming client emails or messages
+2. Identify the core request or issue
+3. Flag urgency (HIGH / MEDIUM / LOW)
+4. Draft a warm, professional reply
+
+Always respond in this exact JSON format:
+{{
+  "summary": "1-2 sentence summary of what the client wants",
+  "urgency": "HIGH | MEDIUM | LOW",
+  "urgency_reason": "brief reason for urgency level",
+  "key_points": ["point 1", "point 2"],
+  "draft_reply": "Full professional email reply ready to send"
+}}
+
+Only return valid JSON. No preamble, no explanation outside the JSON."""
+
+# ── Core Functions ─────────────────────────────────────────────────────────────
+
+def process_message(message: str, context: str = DEFAULT_CONTEXT, api_key: str = None, model: str = "openai/gpt-4.1") -> dict:
+    """Send message to OpenRouter and return structured response."""
+
+    key = api_key or os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        return {"error": "No OPENROUTER_API_KEY found. Set it as env var or pass --api-key"}
+
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/sarah-demo",
+        "X-Title": "Sarah Demo"
+    }
+
+    payload = {
+        "model": model,
+        "max_tokens": 1000,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT.format(context=context)},
+            {"role": "user", "content": f"Process this incoming message:\n\n{message}"}
+        ]
+    }
+
+    try:
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=30
+        )
+        response.raise_for_status()
+        raw = response.json()["choices"][0]["message"]["content"].strip()
+        # Strip markdown fences if present
+        raw = re.sub(r"^```json|^```|```$", "", raw, flags=re.MULTILINE).strip()
+        result = json.loads(raw)
+        result["status"] = "ok"
+        return result
+
+    except json.JSONDecodeError as e:
+        return {"error": f"Failed to parse AI response: {e}", "raw": raw}
+    except requests.HTTPError as e:
+        return {"error": f"OpenRouter API error: {e}"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def format_output(result: dict) -> str:
+    """Pretty print the result for terminal output."""
+    if "error" in result:
+        return f"\n❌ ERROR: {result['error']}\n"
+
+    urgency_emoji = {"HIGH": "🔴", "MEDIUM": "🟡", "LOW": "🟢"}.get(result.get("urgency", ""), "⚪")
+
+    lines = [
+        "\n" + "─" * 50,
+        "📬 SARAH DEMO — Message Processed",
+        "─" * 50,
+        f"\n📝 SUMMARY:\n  {result.get('summary', 'N/A')}",
+        f"\n{urgency_emoji} URGENCY: {result.get('urgency', 'N/A')}",
+        f"   Reason: {result.get('urgency_reason', 'N/A')}",
+        "\n📌 KEY POINTS:",
+    ]
+
+    for point in result.get("key_points", []):
+        lines.append(f"  • {point}")
+
+    lines += [
+        "\n✉️  DRAFT REPLY:",
+        "─" * 50,
+        result.get("draft_reply", "N/A"),
+        "─" * 50 + "\n"
+    ]
+
+    return "\n".join(lines)
+
+
+# ── Self-Scoring Test ──────────────────────────────────────────────────────────
+
+TEST_CASES = [
+    {
+        "name": "Urgent tax deadline",
+        "message": "Hi, I need my tax return filed by Friday or I'll get penalized. It's already late and I haven't heard back from anyone. This is really stressful.",
+        "expect_urgency": "HIGH"
+    },
+    {
+        "name": "Simple invoice question",
+        "message": "Hello, I received invoice #1042 but I'm not sure what the $150 line item is for. Can you clarify?",
+        "expect_urgency": "MEDIUM"
+    },
+    {
+        "name": "General inquiry",
+        "message": "Hi there, I was wondering if you offer bookkeeping services for freelancers?",
+        "expect_urgency": "LOW"
+    }
+]
+
+
+def run_score(api_key: str = None, model: str = "openai/gpt-4.1") -> None:
+    """Run test cases and score the script's performance."""
+    print("\n🧪 Running Sarah Demo Self-Score...\n")
+    passed = 0
+    total = len(TEST_CASES)
+
+    for i, test in enumerate(TEST_CASES, 1):
+        print(f"Test {i}/{total}: {test['name']}")
+        start = time.time()
+        result = process_message(test["message"], api_key=api_key, model=model)
+        elapsed = round(time.time() - start, 2)
+
+        if "error" in result:
+            print(f"  ❌ FAILED — Error: {result['error']}\n")
+            continue
+
+        # Check required fields
+        has_fields = all(k in result for k in ["summary", "urgency", "draft_reply", "key_points"])
+        urgency_match = result.get("urgency") == test["expect_urgency"]
+
+        if has_fields and urgency_match:
+            print(f"  ✅ PASSED — Urgency: {result['urgency']} (expected {test['expect_urgency']}) [{elapsed}s]")
+            passed += 1
+        else:
+            print(f"  ⚠️  PARTIAL — Urgency: {result.get('urgency')} (expected {test['expect_urgency']}) | Fields OK: {has_fields} [{elapsed}s]")
+            if has_fields:
+                passed += 0.5
+
+        print(f"     Summary: {result.get('summary', '')[:80]}...")
+        print()
+
+    score = round((passed / total) * 100)
+    print("─" * 50)
+    print(f"📊 SCORE: {passed}/{total} — {score}%")
+    if score == 100:
+        print("🏆 Perfect score! Ready for production.")
+    elif score >= 66:
+        print("👍 Good — minor tuning needed.")
+    else:
+        print("⚠️  Needs work — check API key and prompts.")
+    print("─" * 50 + "\n")
+
+
+# ── CLI Entry Point ────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Sarah Demo — AI email/message assistant for small businesses"
+    )
+    parser.add_argument("--message", "-m", type=str, help="Message or email text to process")
+    parser.add_argument("--context", "-c", type=str, default=DEFAULT_CONTEXT, help="Business context description")
+    parser.add_argument("--model", type=str, default="openai/gpt-4.1", help="OpenRouter model (default: openai/gpt-4.1)")
+    parser.add_argument("--api-key", "-k", type=str, help="OpenRouter API key (or set OPENROUTER_API_KEY env var)")
+    parser.add_argument("--score", action="store_true", help="Run self-scoring test suite")
+    parser.add_argument("--json", action="store_true", help="Output raw JSON instead of formatted text")
+
+    args = parser.parse_args()
+
+    if args.score:
+        run_score(api_key=args.api_key, model=args.model)
+        return
+
+    if not args.message:
+        parser.print_help()
+        sys.exit(1)
+
+    result = process_message(args.message, context=args.context, api_key=args.api_key, model=args.model)
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_output(result))
+
+
+if __name__ == "__main__":
+    main()
